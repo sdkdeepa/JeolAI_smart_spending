@@ -13,7 +13,7 @@ from google import genai
 from google.genai import types
 
 # config must be imported before reading any environment variable.
-from backend import budget, config, tracer  # noqa: F401
+from backend import budget, config, db, tracer  # noqa: F401
 from backend.tools import execute_tool
 
 logger = logging.getLogger("jeolai.gemini")
@@ -68,6 +68,10 @@ Operating rules:
 
    Preserve the matched product context so a reply such as "Size 10" retries
    update_cart for that product with size="10".
+
+   Never choose or guess a size. Pass size only when the user has stated it.
+   If the user has not given a size, call update_cart without size so it can
+   ask them. Do not check out while any cart item still needs a size.
 
    Never claim an item was added when the tool rejected it.
 
@@ -440,6 +444,117 @@ def _run_tool(
     )
 
     return result
+
+
+# ---------------------------------------------------------------------------
+# Size provenance: a size counts only if the shopper actually said it.
+# The backend already rejects a sized item with no size, but the model could
+# fill one in on its own (for example "M"). These helpers drop a model-chosen
+# size so update_cart returns needs_input and the agent asks the shopper.
+# ---------------------------------------------------------------------------
+
+_SIZE_WORDS: dict[str, list[str]] = {
+    "xs": ["extra small", "extra-small", "x-small"],
+    "s": ["small"],
+    "m": ["medium"],
+    "l": ["large"],
+    "xl": ["extra large", "extra-large", "x-large"],
+    "s/m": ["small/medium", "small-medium"],
+    "l/xl": ["large/extra large", "large/xl"],
+}
+
+_CART_BLOCKING_STATUSES = {"needs_input", "invalid_variant"}
+
+
+def _all_user_text(contents: list[types.Content]) -> list[str]:
+    """Every text message the shopper typed in this conversation."""
+    messages = []
+    for content in contents:
+        if getattr(content, "role", None) != "user":
+            continue
+        texts = [
+            part.text
+            for part in (getattr(content, "parts", None) or [])
+            if getattr(part, "text", None)
+        ]
+        if texts:
+            messages.append(" ".join(texts))
+    return messages
+
+
+def _size_stated_by_user(size: str, messages: list[str]) -> bool:
+    target = size.strip().lower()
+    if not target:
+        return False
+    token = re.escape(target)
+    contextual = [
+        rf"\bsize\s*[:#]?\s*{token}(?![\w/])",
+        rf"(?<![\w/]){token}\s+size\b",
+        rf"\b(?:in|wear|take|need|want|get)\s+(?:a\s+|an\s+|size\s+)?{token}(?![\w/])",
+    ]
+    # Multi-character sizes such as "XL", "S/M" or "32" can appear on their own.
+    # Single characters ("M", "2") need context, since "2" is usually a quantity.
+    bare = (
+        rf"(?<![\w$./]){token}(?![\w%/]|\.\d)" if len(target) > 1 else None
+    )
+    for message in messages:
+        text = message.lower()
+        if text.strip(" .!?\"'") in {target, f"size {target}"}:
+            return True
+        if any(re.search(pattern, text) for pattern in contextual):
+            return True
+        if bare and re.search(bare, text):
+            return True
+        for word in _SIZE_WORDS.get(target, []):
+            if re.search(rf"\b{re.escape(word)}\b", text):
+                return True
+    return False
+
+
+def _enforce_user_size(
+    session_id: str,
+    name: str,
+    args: dict[str, Any],
+    contents: list[types.Content],
+) -> dict[str, Any]:
+    """Drop a size the model chose itself, so update_cart asks the shopper."""
+    if name != "update_cart":
+        return args
+    size = args.get("size")
+    if not isinstance(size, str) or not size.strip():
+        return args
+    if args.get("action", "add") not in {"add", "set"}:
+        return args
+    product = db.resolve_product(str(args.get("product_name") or ""))
+    if not product or not product.get("requires_size"):
+        return args
+    if _size_stated_by_user(size, _all_user_text(contents)):
+        return args
+
+    tracer.record_event(
+        session_id,
+        "Size not given by shopper: asking before adding to cart",
+        details={"product": product["name"], "model_chosen_size": size},
+        step_type="policy",
+    )
+    cleaned = dict(args)
+    cleaned.pop("size", None)
+    return cleaned
+
+
+def _cart_blocked(result: dict[str, Any]) -> bool:
+    return result.get("status") in _CART_BLOCKING_STATUSES
+
+
+def _checkout_skipped_result() -> dict[str, Any]:
+    return {
+        "success": False,
+        "status": "blocked",
+        "error": (
+            "Checkout not run: a cart item still needs a size. "
+            "Ask the shopper for it first."
+        ),
+    }
 
 
 def _response_content(
@@ -928,13 +1043,20 @@ def _agent_loop(
             }
 
         response_parts = []
+        cart_blocked = False
 
         for call in calls:
-            args = dict(call.args or {})
+            args = _enforce_user_size(
+                session_id, call.name, dict(call.args or {}), contents
+            )
             if call.name == "checkout" and state.get("completed_checkout"):
                 result = _duplicate_checkout_result(state["completed_checkout"])
+            elif call.name == "checkout" and cart_blocked:
+                result = _checkout_skipped_result()
             else:
                 result = _run_tool(session_id, call.name, args)
+                if call.name == "update_cart" and _cart_blocked(result):
+                    cart_blocked = True
                 if call.name == "checkout" and result.get("success"):
                     state["completed_checkout"] = result
 
@@ -1102,12 +1224,26 @@ def resume_after_approval(
     checkout_result: dict[str, Any] | None = None
     response_parts = []
 
+    cart_blocked = False
+
     for call in calls:
         name = call["name"]
-        args = dict(call.get("args") or {})
+        args = _enforce_user_size(
+            session_id, name, dict(call.get("args") or {}), messages
+        )
 
         if name != "checkout":
             result = _run_tool(session_id, name, args)
+            if name == "update_cart" and _cart_blocked(result):
+                cart_blocked = True
+        elif approved and cart_blocked:
+            result = _checkout_skipped_result()
+            checkout_result = result
+            tracer.record_event(
+                session_id,
+                "Checkout approved but not run: a cart item needs a size",
+                step_type="approval",
+            )
         elif approved:
             result = _run_tool(session_id, name, args)
             checkout_result = result
